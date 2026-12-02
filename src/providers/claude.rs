@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use crate::json::JsonValue;
 use crate::model::{current_epoch_secs, parse_iso8601_utc, ProviderUsage, QuotaWindow};
 use crate::providers::{cache_dir, home_dir, resolve_binary, write_private_file};
-
 const CLAUDE_RPC_TIMEOUT_SECS: u64 = 10;
 const CLAUDE_GRACEFUL_EXIT_SECS: u64 = 5;
 
@@ -36,14 +35,116 @@ pub fn claude_settings_path() -> PathBuf {
     home_dir().join(".claude").join("settings.json")
 }
 
+/// One Claude Code login, identified by its configuration directory.
+/// `label == None` is the default `~/.claude` account (keeps the original names and cache path).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaudeAccount {
+    pub label: Option<String>,
+    pub config_dir: PathBuf,
+}
+
+impl ClaudeAccount {
+    pub fn provider_name(&self) -> String {
+        match &self.label {
+            Some(l) => format!("Claude Code ({})", l),
+            None => "Claude Code".to_string(),
+        }
+    }
+
+    pub fn cache_path(&self) -> PathBuf {
+        match &self.label {
+            Some(l) => cache_dir().join(format!("claude_statusline-{}.json", l)),
+            None => claude_cache_path(),
+        }
+    }
+
+    /// Attaches this account's name and the right login command to a "waiting" (logged-out) result.
+    pub fn label_usage(&self, mut usage: ProviderUsage) -> ProviderUsage {
+        usage.provider = self.provider_name();
+        if usage.status == "waiting" && self.label.is_some() {
+            let dir = match self.config_dir.strip_prefix(home_dir()) {
+                Ok(rel) => format!("~/{}", rel.display()),
+                Err(_) => self.config_dir.display().to_string(),
+            };
+            usage.error_message = Some(format!(
+                "Claude CLI session expired. Run 'CLAUDE_CONFIG_DIR={} claude auth login' in terminal, then restart",
+                dir
+            ));
+        }
+        usage
+    }
+}
+
+fn default_claude_dir() -> PathBuf {
+    home_dir().join(".claude")
+}
+
+fn account_for_dir(dir: PathBuf) -> ClaudeAccount {
+    let dir = match dir.to_str().and_then(|s| s.strip_prefix("~/")) {
+        Some(rest) => home_dir().join(rest),
+        None => dir,
+    };
+    if dir == default_claude_dir() {
+        return ClaudeAccount { label: None, config_dir: dir };
+    }
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let label = name
+        .strip_prefix(".claude-")
+        .or_else(|| name.strip_prefix('.'))
+        .unwrap_or(&name)
+        .to_string();
+    ClaudeAccount { label: Some(label), config_dir: dir }
+}
+
+/// Accounts to monitor: `USAGE_VISUALIZER_CLAUDE_DIRS` (colon-separated) if set, otherwise
+/// `~/.claude` plus every `~/.claude-*` directory that Claude Code has initialized (`.claude.json`).
+pub fn claude_accounts() -> Vec<ClaudeAccount> {
+    let dirs: Vec<PathBuf> = match env::var_os("USAGE_VISUALIZER_CLAUDE_DIRS") {
+        Some(v) if !v.is_empty() => env::split_paths(&v).collect(),
+        _ => {
+            let mut found: Vec<PathBuf> = fs::read_dir(home_dir())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(".claude-"))
+                        && p.join(".claude.json").is_file()
+                })
+                .collect();
+            found.sort();
+            found.insert(0, default_claude_dir());
+            found
+        }
+    };
+    dirs.into_iter().map(account_for_dir).collect()
+}
+
+/// Account of the `claude` process that invoked us (statusLine hook inherits CLAUDE_CONFIG_DIR).
+pub fn current_claude_account() -> ClaudeAccount {
+    match env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(d) if !d.is_empty() => account_for_dir(PathBuf::from(d)),
+        _ => account_for_dir(default_claude_dir()),
+    }
+}
+
 /// Fetches Claude Code usage via the official CLI control_request `get_usage` (0 tokens consumed),
 /// ensuring graceful process exit (closing stdin and waiting for exit) so OAuth token refreshes
 /// are flushed cleanly to macOS Keychain.
-pub fn fetch_claude_usage() -> ProviderUsage {
-    let now = current_epoch_secs();
-    let cache_path = claude_cache_path();
+pub fn fetch_claude_usage(account: &ClaudeAccount) -> ProviderUsage {
+    account.label_usage(fetch_claude_usage_inner(account))
+}
 
-    match fetch_claude_via_control_request(now) {
+fn fetch_claude_usage_inner(account: &ClaudeAccount) -> ProviderUsage {
+    let now = current_epoch_secs();
+    let cache_path = account.cache_path();
+
+    match fetch_claude_via_control_request(now, account) {
         ClaudeControlResult::Ok(live) => {
             let _ = write_private_file(&cache_path, &live.to_json().to_string_pretty());
             return live;
@@ -88,10 +189,18 @@ pub fn fetch_claude_usage() -> ProviderUsage {
     }
 }
 
-fn fetch_claude_via_control_request(now: i64) -> ClaudeControlResult {
+fn fetch_claude_via_control_request(now: i64, account: &ClaudeAccount) -> ClaudeControlResult {
     let bin = resolve_binary("claude", "CLAUDE_BIN");
 
-    let mut child = match Command::new(&bin)
+    let mut cmd = Command::new(&bin);
+    // The default account must run without CLAUDE_CONFIG_DIR: setting it (even to ~/.claude)
+    // makes Claude Code use a different .claude.json / Keychain entry.
+    if account.label.is_none() {
+        cmd.env_remove("CLAUDE_CONFIG_DIR");
+    } else {
+        cmd.env("CLAUDE_CONFIG_DIR", &account.config_dir);
+    }
+    let mut child = match cmd
         .args([
             "-p",
             "--input-format",
@@ -361,23 +470,40 @@ pub fn process_statusline_payload(
         .and_then(|v| v.as_i64());
 
     if five_used.is_some() || seven_used.is_some() {
-        let mut windows = Vec::new();
+        let mut fresh = Vec::new();
         if let Some(used) = five_used {
-            windows.push(QuotaWindow::from_used("5h window", used, five_reset));
+            fresh.push(QuotaWindow::from_used("5h window", used, five_reset));
         }
         if let Some(used) = seven_used {
-            windows.push(QuotaWindow::from_used("Weekly (7d)", used, seven_reset));
+            fresh.push(QuotaWindow::from_used("Weekly (7d)", used, seven_reset));
         }
-        let snapshot = ProviderUsage {
-            provider: "Claude Code".to_string(),
-            status: "ok".to_string(),
-            source: "statusline-hook".to_string(),
-            plan: None,
-            extra_note: Some(format!("Model: {}", model_name)),
-            windows,
-            updated_at_epoch: now,
-            error_message: None,
-        };
+        // The statusLine payload only carries 5h/7d. Merge them into the last full snapshot so
+        // model-scoped windows (e.g. Fable) and the plan from the live get_usage query survive.
+        let mut snapshot = fs::read_to_string(cache_path)
+            .ok()
+            .and_then(|raw| JsonValue::parse(&raw).ok())
+            .and_then(|v| ProviderUsage::from_json(&v))
+            .unwrap_or_else(|| ProviderUsage {
+                provider: "Claude Code".to_string(),
+                status: "ok".to_string(),
+                source: String::new(),
+                plan: None,
+                extra_note: None,
+                windows: Vec::new(),
+                updated_at_epoch: now,
+                error_message: None,
+            });
+        for w in fresh {
+            match snapshot.windows.iter_mut().find(|old| old.label == w.label) {
+                Some(old) => *old = w,
+                None => snapshot.windows.push(w),
+            }
+        }
+        snapshot.status = "ok".to_string();
+        snapshot.source = "statusline-hook".to_string();
+        snapshot.extra_note = Some(format!("Model: {}", model_name));
+        snapshot.updated_at_epoch = now;
+        snapshot.error_message = None;
         write_private_file(cache_path, &snapshot.to_json().to_string_pretty())?;
     }
 
@@ -468,6 +594,60 @@ mod tests {
         assert_eq!(usage.windows[0].remaining_percent, 68.0);
         assert_eq!(usage.windows[1].label, "Weekly (7d)");
         assert_eq!(usage.windows[1].remaining_percent, 86.0);
+    }
+
+    #[test]
+    fn test_hook_keeps_model_scoped_windows() {
+        let tmp_cache = temp_dir().join("usage_vis_test_claude_hook_merge.json");
+        let live = r#"{"type":"control_response","response":{"response":{
+            "subscription_type":"team","rate_limits_available":true,
+            "rate_limits":{
+                "five_hour":{"utilization":10.0,"resets_at":"2030-01-01T00:00:00Z"},
+                "seven_day":{"utilization":20.0,"resets_at":"2030-01-05T00:00:00Z"},
+                "model_scoped":[{"display_name":"Fable","utilization":5.0,"resets_at":"2030-01-05T00:00:00Z"}]
+            }}}}"#;
+        let ClaudeControlResult::Ok(usage) = parse_claude_control_response(live, 1790000000) else {
+            panic!("Expected Ok usage");
+        };
+        write_private_file(&tmp_cache, &usage.to_json().to_string_pretty()).unwrap();
+
+        let hook = r#"{"model":{"display_name":"Opus"},"rate_limits":{
+            "five_hour":{"used_percentage":40.0,"resets_at":1893456000}}}"#;
+        process_statusline_payload(hook, &tmp_cache, 1790000100).expect("hook ok");
+
+        let merged = read_claude_cache(&tmp_cache, 1790000200);
+        let labels: Vec<&str> = merged.windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, ["5h window", "Weekly (7d)", "Fable (Weekly)"]);
+        assert_eq!(merged.windows[0].remaining_percent, 60.0); // updated by hook
+        assert_eq!(merged.windows[1].remaining_percent, 80.0); // kept from live query
+        assert_eq!(merged.plan.as_deref(), Some("team"));
+        assert_eq!(merged.source, "statusline-hook");
+
+        let _ = fs::remove_file(&tmp_cache);
+    }
+
+    #[test]
+    fn test_account_for_dir() {
+        let default = account_for_dir(home_dir().join(".claude"));
+        assert_eq!(default.label, None);
+        assert_eq!(default.provider_name(), "Claude Code");
+        assert_eq!(default.cache_path(), claude_cache_path());
+
+        let nk = account_for_dir(PathBuf::from("~/.claude-nk"));
+        assert_eq!(nk.label.as_deref(), Some("nk"));
+        assert_eq!(nk.config_dir, home_dir().join(".claude-nk"));
+        assert_eq!(nk.provider_name(), "Claude Code (nk)");
+        assert!(nk.cache_path().ends_with("claude_statusline-nk.json"));
+
+        let waiting = nk.label_usage(read_claude_cache(Path::new("/nonexistent"), 0));
+        assert_eq!(waiting.provider, "Claude Code (nk)");
+        assert!(waiting
+            .error_message
+            .unwrap()
+            .contains("CLAUDE_CONFIG_DIR=~/.claude-nk claude auth login"));
+
+        let other = account_for_dir(PathBuf::from("/srv/work-claude"));
+        assert_eq!(other.label.as_deref(), Some("work-claude"));
     }
 
     #[test]
