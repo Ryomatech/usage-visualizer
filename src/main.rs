@@ -207,9 +207,7 @@ fn fallback_to_previous_if_error(
 }
 
 fn read_account_cache(acct: &ClaudeAccount, now: i64) -> ProviderUsage {
-    let mut usage = read_claude_cache(&acct.cache_path(), now);
-    usage.provider = acct.provider_name();
-    usage
+    acct.label_usage(read_claude_cache(&acct.cache_path(), now))
 }
 
 fn get_or_refresh_state(ttl_secs: u64, force_refresh: bool) -> DashboardState {

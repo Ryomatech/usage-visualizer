@@ -58,9 +58,11 @@ pub fn render_dashboard(state: &DashboardState, now_epoch: i64, opts: &RenderOpt
         .max()
         .unwrap_or(0)
         .max(15);
-    out.push_str(&format!("{}{}\n", c(DIM), "─".repeat(88)));
+    // provider + " " + window(25) + " " + remaining(10) + " " + bar(22) + " " + resets-in(23)
+    let width = pw + 84;
+    out.push_str(&format!("{}{}{}\n", c(DIM), "─".repeat(width), c(RESET)));
     out.push_str(&format!(
-        "{}{:<pw$} {:<25} {:>9}   {:<22} {:<20}{}\n",
+        "{}{:<pw$} {:<25} {:>9}  {:<22} {:<23}{}\n",
         c(BOLD),
         "Provider",
         "Window",
@@ -69,18 +71,18 @@ pub fn render_dashboard(state: &DashboardState, now_epoch: i64, opts: &RenderOpt
         "Resets In",
         c(RESET)
     ));
-    out.push_str(&format!("{}{}{}\n", c(DIM), "─".repeat(88), c(RESET)));
+    out.push_str(&format!("{}{}{}\n", c(DIM), "─".repeat(width), c(RESET)));
 
     let mut warnings: Vec<String> = Vec::new();
 
     for (idx, provider) in state.providers.iter().enumerate() {
         if idx > 0 {
-            out.push_str(&format!("{}{}{}\n", c(DIM), "·".repeat(88), c(RESET)));
+            out.push_str(&format!("{}{}{}\n", c(DIM), "·".repeat(width), c(RESET)));
         }
         render_provider(provider, pw, now_epoch, opts, &mut out, &mut warnings);
     }
 
-    out.push_str(&format!("{}{}{}\n", c(DIM), "─".repeat(88), c(RESET)));
+    out.push_str(&format!("{}{}{}\n", c(DIM), "─".repeat(width), c(RESET)));
 
     if !warnings.is_empty() {
         for w in &warnings {
@@ -168,7 +170,7 @@ fn render_provider(
             format_reset_countdown(win.resets_at_epoch, now_epoch, opts.tz_offset_secs);
 
         out.push_str(&format!(
-            "{}{:<pw$}{} {:<25} {}{}{}{} {}{}{} {:<20}\n",
+            "{}{:<pw$}{} {:<25} {}{}{}{} {}{}{} {:<23}\n",
             c(BOLD),
             provider_col,
             c(RESET),
