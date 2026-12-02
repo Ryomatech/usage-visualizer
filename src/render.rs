@@ -50,9 +50,17 @@ pub fn render_dashboard(state: &DashboardState, now_epoch: i64, opts: &RenderOpt
         mode_str,
         c(RESET)
     ));
+    // Provider column grows to fit account-suffixed names like "Claude Code (work)".
+    let pw = state
+        .providers
+        .iter()
+        .map(|p| p.provider.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(15);
     out.push_str(&format!("{}{}\n", c(DIM), "─".repeat(88)));
     out.push_str(&format!(
-        "{}{:<15} {:<25} {:>9}   {:<22} {:<20}{}\n",
+        "{}{:<pw$} {:<25} {:>9}   {:<22} {:<20}{}\n",
         c(BOLD),
         "Provider",
         "Window",
@@ -69,7 +77,7 @@ pub fn render_dashboard(state: &DashboardState, now_epoch: i64, opts: &RenderOpt
         if idx > 0 {
             out.push_str(&format!("{}{}{}\n", c(DIM), "·".repeat(88), c(RESET)));
         }
-        render_provider(provider, now_epoch, opts, &mut out, &mut warnings);
+        render_provider(provider, pw, now_epoch, opts, &mut out, &mut warnings);
     }
 
     out.push_str(&format!("{}{}{}\n", c(DIM), "─".repeat(88), c(RESET)));
@@ -85,6 +93,7 @@ pub fn render_dashboard(state: &DashboardState, now_epoch: i64, opts: &RenderOpt
 
 fn render_provider(
     provider: &ProviderUsage,
+    pw: usize,
     now_epoch: i64,
     opts: &RenderOptions,
     out: &mut String,
@@ -109,7 +118,7 @@ fn render_provider(
             .as_deref()
             .unwrap_or("No usage windows available");
         out.push_str(&format!(
-            "{}{:<15}{} {}{}{}\n",
+            "{}{:<pw$}{} {}{}{}\n",
             c(BOLD),
             provider.provider,
             c(RESET),
@@ -159,7 +168,7 @@ fn render_provider(
             format_reset_countdown(win.resets_at_epoch, now_epoch, opts.tz_offset_secs);
 
         out.push_str(&format!(
-            "{}{:<15}{} {:<25} {}{}{}{} {}{}{} {:<20}\n",
+            "{}{:<pw$}{} {:<25} {}{}{}{} {}{}{} {:<20}\n",
             c(BOLD),
             provider_col,
             c(RESET),
@@ -189,7 +198,7 @@ fn render_provider(
     }
 
     out.push_str(&format!(
-        "{:<15} {}{}{}\n",
+        "{:<pw$} {}{}{}\n",
         "",
         c(DIM),
         meta_parts.join(" | "),

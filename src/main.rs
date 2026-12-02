@@ -14,8 +14,8 @@ use crate::json::JsonValue;
 use crate::model::{current_epoch_secs, DashboardState, ProviderUsage};
 use crate::providers::antigravity::fetch_antigravity_usage;
 use crate::providers::claude::{
-    claude_cache_path, claude_settings_path, configure_claude_settings, fetch_claude_usage,
-    process_statusline_payload, read_claude_cache,
+    claude_accounts, claude_settings_path, configure_claude_settings, current_claude_account,
+    fetch_claude_usage, process_statusline_payload, read_claude_cache, ClaudeAccount,
 };
 use crate::providers::codex::fetch_codex_usage;
 use crate::providers::{cache_dir, write_private_file};
@@ -120,21 +120,29 @@ fn save_cached_state(state: &DashboardState) {
 fn collect_all_providers(prev: Option<&DashboardState>) -> DashboardState {
     let now = current_epoch_secs();
 
-    // Run all 3 providers in parallel so total latency is bounded by the slowest one
-    let h_claude = thread::spawn(fetch_claude_usage);
+    // Run all providers (one thread per Claude account) in parallel so total latency is bounded by the slowest one
+    let h_claude: Vec<_> = claude_accounts()
+        .into_iter()
+        .map(|acct| (acct.provider_name(), thread::spawn(move || fetch_claude_usage(&acct))))
+        .collect();
     let h_codex = thread::spawn(fetch_codex_usage);
     let h_agy = thread::spawn(fetch_antigravity_usage);
 
-    let claude = h_claude.join().unwrap_or_else(|_| ProviderUsage {
-        provider: "Claude Code".to_string(),
-        status: "error".to_string(),
-        source: "statusline-hook".to_string(),
-        plan: None,
-        extra_note: None,
-        windows: Vec::new(),
-        updated_at_epoch: now,
-        error_message: Some("Claude worker thread panicked".to_string()),
-    });
+    let mut providers: Vec<ProviderUsage> = h_claude
+        .into_iter()
+        .map(|(name, h)| {
+            h.join().unwrap_or_else(|_| ProviderUsage {
+                provider: name,
+                status: "error".to_string(),
+                source: "statusline-hook".to_string(),
+                plan: None,
+                extra_note: None,
+                windows: Vec::new(),
+                updated_at_epoch: now,
+                error_message: Some("Claude worker thread panicked".to_string()),
+            })
+        })
+        .collect();
     let codex = h_codex.join().unwrap_or_else(|_| ProviderUsage {
         provider: "Codex".to_string(),
         status: "error".to_string(),
@@ -156,11 +164,12 @@ fn collect_all_providers(prev: Option<&DashboardState>) -> DashboardState {
         error_message: Some("Antigravity worker thread panicked".to_string()),
     });
 
-    let providers = vec![
-        fallback_to_previous_if_error(claude, prev, now),
-        fallback_to_previous_if_error(codex, prev, now),
-        fallback_to_previous_if_error(agy, prev, now),
-    ];
+    providers.push(codex);
+    providers.push(agy);
+    let providers = providers
+        .into_iter()
+        .map(|p| fallback_to_previous_if_error(p, prev, now))
+        .collect();
 
     let state = DashboardState {
         updated_at_epoch: now,
@@ -197,6 +206,12 @@ fn fallback_to_previous_if_error(
     current
 }
 
+fn read_account_cache(acct: &ClaudeAccount, now: i64) -> ProviderUsage {
+    let mut usage = read_claude_cache(&acct.cache_path(), now);
+    usage.provider = acct.provider_name();
+    usage
+}
+
 fn get_or_refresh_state(ttl_secs: u64, force_refresh: bool) -> DashboardState {
     let now = current_epoch_secs();
     let cached = load_cached_state();
@@ -204,16 +219,18 @@ fn get_or_refresh_state(ttl_secs: u64, force_refresh: bool) -> DashboardState {
         if let Some(ref state) = cached {
             if now - state.updated_at_epoch < ttl_secs as i64 {
                 let mut updated = state.clone();
-                let cpath = claude_cache_path();
-                if cpath.exists() {
-                    let fresh_claude = read_claude_cache(&cpath, now);
-                    if !fresh_claude.windows.is_empty() {
-                        if let Some(slot) = updated
-                            .providers
-                            .iter_mut()
-                            .find(|p| p.provider == "Claude Code")
-                        {
-                            *slot = fresh_claude;
+                for acct in claude_accounts() {
+                    let cpath = acct.cache_path();
+                    if cpath.exists() {
+                        let fresh_claude = read_account_cache(&acct, now);
+                        if !fresh_claude.windows.is_empty() {
+                            if let Some(slot) = updated
+                                .providers
+                                .iter_mut()
+                                .find(|p| p.provider == fresh_claude.provider)
+                            {
+                                *slot = fresh_claude;
+                            }
                         }
                     }
                 }
@@ -251,7 +268,9 @@ OPTIONS:
 ENVIRONMENT VARIABLES:
   CODEX_BIN                   Path to codex binary (auto-detected if omitted)
   AGY_BIN                     Path to agy binary (auto-detected if omitted)
-  CLAUDE_CONFIG_DIR           Path to Claude config dir (default: ~/.claude)
+  CLAUDE_CONFIG_DIR           Claude config dir for setup-claude / claude-hook (default: ~/.claude)
+  USAGE_VISUALIZER_CLAUDE_DIRS  Colon-separated Claude config dirs to monitor
+                              (default: ~/.claude plus every initialized ~/.claude-*)
   USAGE_VISUALIZER_CACHE_DIR  Path to cache directory (default: ~/.cache/usage-visualizer)
   TZ_OFFSET_HOURS             Local timezone offset from UTC in hours (default: 9)
 "
@@ -269,7 +288,7 @@ fn main() {
             let mut input = String::new();
             if io::stdin().read_to_string(&mut input).is_ok() && !input.trim().is_empty() {
                 let now = current_epoch_secs();
-                match process_statusline_payload(&input, &claude_cache_path(), now) {
+                match process_statusline_payload(&input, &current_claude_account().cache_path(), now) {
                     Ok(bar) => {
                         print!("{}", bar);
                         let _ = io::stdout().flush();
@@ -319,10 +338,14 @@ fn main() {
                 warn_threshold_percent: cfg.warn_threshold,
             };
 
-            let claude_path = claude_cache_path();
-            let mut last_claude_mtime = fs::metadata(&claude_path)
-                .and_then(|m| m.modified())
-                .ok();
+            let mtime = |p: &PathBuf| fs::metadata(p).and_then(|m| m.modified()).ok();
+            let mut claude_watch: Vec<_> = claude_accounts()
+                .into_iter()
+                .map(|a| {
+                    let t = mtime(&a.cache_path());
+                    (a, t)
+                })
+                .collect();
 
             let mut state = get_or_refresh_state(cfg.interval_secs, cfg.force_refresh);
             let now = current_epoch_secs();
@@ -337,21 +360,21 @@ fn main() {
                 let mut needs_redraw = false;
 
                 // 1. Check if Claude Code statusLine hook updated its cache file (zero subprocesses, 1 stat syscall)
-                let cur_claude_mtime = fs::metadata(&claude_path)
-                    .and_then(|m| m.modified())
-                    .ok();
-                if cur_claude_mtime != last_claude_mtime {
-                    last_claude_mtime = cur_claude_mtime;
-                    let fresh_claude = read_claude_cache(&claude_path, now);
-                    if let Some(slot) = state
-                        .providers
-                        .iter_mut()
-                        .find(|p| p.provider == "Claude Code")
-                    {
-                        *slot = fresh_claude;
+                for (acct, last_mtime) in claude_watch.iter_mut() {
+                    let cur = mtime(&acct.cache_path());
+                    if cur != *last_mtime {
+                        *last_mtime = cur;
+                        let fresh_claude = read_account_cache(acct, now);
+                        if let Some(slot) = state
+                            .providers
+                            .iter_mut()
+                            .find(|p| p.provider == fresh_claude.provider)
+                        {
+                            *slot = fresh_claude;
+                        }
+                        save_cached_state(&state);
+                        needs_redraw = true;
                     }
-                    save_cached_state(&state);
-                    needs_redraw = true;
                 }
 
                 // 2. Check if the 5-minute refresh interval has elapsed
